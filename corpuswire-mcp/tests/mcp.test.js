@@ -3173,6 +3173,25 @@ const MOCK_TRACE = {
     unsupportedIdentifiers: { count: 1, values: ["PrivateThing"] } },
 };
 
+test("private retrieval journal records the server's file-map facts as codes and counts", async () => {
+  await withRetrievalJournalFixture(async ({ launch, readEvents }) => {
+    const facts = { status: "applied", paths: 40, filesNamed: 12, units: 30, picked: 9, delivered: 21,
+      filePickMs: 2100, unitPickMs: 1300, note: "src/private/path.py" };
+    const host = launch({ MOCK_FILE_MAP: JSON.stringify(facts) });
+    const response = await host.call(1, "corpuswire_search", { query: "how is it layered" });
+    assert.equal(response.result.isError, false);
+    assert.match(response.result.content[0].text, /- fileMap: applied \(12 file\(s\) named/);
+    const [{ event }] = await readEvents();
+    const { note, ...kept } = facts;
+    assert.deepEqual(event.fileMap, kept);
+  });
+  await withRetrievalJournalFixture(async ({ launch, readEvents }) => {
+    assert.equal((await launch({}).call(1)).result.isError, false);
+    const [{ event }] = await readEvents();
+    assert.equal(event.fileMap, null);
+  });
+});
+
 test("private retrieval journal stores the engine stage trace and keeps it out of delivered text", async () => {
   await withRetrievalJournalFixture(async ({ launch, readEvents }) => {
     const host = launch({ MOCK_STAGE_TRACE: JSON.stringify(MOCK_TRACE) });
@@ -3536,6 +3555,7 @@ export class CorpusWireClient {
         retrieval_backend: "qdrant_hybrid",
         ...(process.env.MOCK_RETRIEVAL_EVENT_ID ? { retrieval_event_id: process.env.MOCK_RETRIEVAL_EVENT_ID } : {}),
         ...(process.env.MOCK_STAGE_TRACE ? { stage_trace: JSON.parse(process.env.MOCK_STAGE_TRACE) } : {}),
+        ...(process.env.MOCK_FILE_MAP ? { file_map: JSON.parse(process.env.MOCK_FILE_MAP) } : {}),
         retrieved_chunks: [
           {
             chunk_id: "chunk-router",
@@ -3746,6 +3766,7 @@ export class CorpusWireClient {
 
     return {
       ...(process.env.MOCK_STAGE_TRACE ? { stage_trace: JSON.parse(process.env.MOCK_STAGE_TRACE) } : {}),
+        ...(process.env.MOCK_FILE_MAP ? { file_map: JSON.parse(process.env.MOCK_FILE_MAP) } : {}),
       retrieval_query: request.prompt,
       retrieval_backend: "qdrant_hybrid",
       retrieved_chunks: [],
