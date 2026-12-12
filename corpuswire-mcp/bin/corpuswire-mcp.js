@@ -146,6 +146,11 @@ const BUILD_FILENAMES = new Set([
   "pyproject.toml", "settings.gradle", "settings.gradle.kts", "setup.cfg", "setup.py", "workspace.json",
 ]);
 const BUILD_EXTENSIONS = new Set([".gradle", ".properties", ".xml"]);
+// IDX-005: CI pipeline files under dot directories, admitted only when the server reports
+// pipeline_files_enabled. Same allow-list as the SDK's isPipelineDotPath and the engine.
+const PIPELINE_DOT_PATH = /^(?:\.github\/workflows\/[^/]+|\.github\/actions\/(?:.+\/)?action|\.gitlab-ci|\.gitlab\/ci\/.+|\.circleci\/config|\.buildkite\/.+|\.azure-pipelines(?:\/.+)?|\.drone|\.travis|\.woodpecker(?:\/.+)?|\.tekton\/.+)\.ya?ml$/;
+const PIPELINE_DOT_SUBTREES = [".github/actions", ".gitlab/ci", ".buildkite", ".azure-pipelines", ".woodpecker", ".tekton"];
+const PIPELINE_DOT_DIRECTORIES = new Set([".github", ".github/workflows", ".gitlab", ".circleci"]);
 const EXCLUDED_PATH_SEGMENTS = new Set([
   ".git",
   ".vscode",
@@ -265,6 +270,7 @@ class SyncManager {
     this.indexableExtensions = new Set(INDEXABLE_EXTENSIONS);
     this.indexableFilenames = new Set(INDEXABLE_FILENAMES);
     this.buildFilesEnabled = false;
+    this.pipelineFilesEnabled = false;
     this.discoveryOnlyFilenames = new Set();
     this.discoveryOnlyExtensions = [];
     this.supportedFileCapabilitiesPromise = null;
@@ -431,6 +437,8 @@ class SyncManager {
             if (BUILD_EXTENSIONS.has(extension)) this.indexableExtensions.add(extension);
           }
         }
+        // IDX-005: the server indexes the allow-listed CI pipeline files under dot directories.
+        this.pipelineFilesEnabled = capabilities.pipeline_files_enabled === true;
       } catch {
         // The local fallback remains safe when an older server lacks capabilities.
       }
@@ -1605,7 +1613,8 @@ class SyncManager {
         excludedFileCount: (changedPaths.excludedFileCount ?? 0) + skippedPaths.length,
         producer: "corpuswire-mcp-scan/v1",
         ignoreDigest: createHash("sha256").update(JSON.stringify({
-          excludedSegments: [...EXCLUDED_PATH_SEGMENTS].sort(), hiddenDirectories: "except-safe-ancestors",
+          excludedSegments: [...EXCLUDED_PATH_SEGMENTS].sort(),
+          hiddenDirectories: context.pipelineFilesEnabled === true ? "except-safe-ancestors+pipeline1" : "except-safe-ancestors",
           sensitiveTerraform: "skip/v1", discoveryOnly: context.buildFilesEnabled === true ? "skip/v1+build1" : "skip/v1",
         })).digest("hex"),
       },
@@ -2031,7 +2040,14 @@ class SyncManager {
           if (
             (EXCLUDED_PATH_SEGMENTS.has(entry.name) || entry.name.startsWith("."))
             && !isSafeIndexableDirectoryAncestor(relativePath)
+            && !(context.pipelineFilesEnabled === true && !EXCLUDED_PATH_SEGMENTS.has(entry.name)
+              && isPipelineDotPathAncestor(relativePath))
           ) {
+            continue;
+          }
+          // IDX-005: inside a pipeline dot directory, descend only where an allowed path can follow.
+          if (context.pipelineFilesEnabled === true && isUnderPipelineDotRoot(relativePath)
+            && !isPipelineDotPathAncestor(relativePath)) {
             continue;
           }
           if (isExcludedDirectory(relativePath, context.excludeGlobs)) {
@@ -2089,6 +2105,7 @@ class SyncManager {
       indexableExtensions: this.indexableExtensions,
       indexableFilenames: this.indexableFilenames,
       buildFilesEnabled: this.buildFilesEnabled === true,
+      pipelineFilesEnabled: this.pipelineFilesEnabled === true,
       discoveryOnlyFilenames: this.discoveryOnlyFilenames,
       discoveryOnlyExtensions: this.discoveryOnlyExtensions,
     };
@@ -2894,6 +2911,8 @@ async function writeRetrievalJournal(params, result, startedAt, elapsedMs, obser
       ? retrievalJournalErrorSummary(observation.error) ?? { category: "other", httpStatus: null, errorCode: null }
       : null,
     ...retrievalJournalStageTrace(observation.stageTrace, full),
+    // ARC-001: what the server's file map did; codes and counts only.
+    fileMap: retrievalJournalFileMap(observation.fileMap),
     workspaceGit: observation.workspaceGit ?? null,
     input: retrievalJournalCapture(input, limits.inputBytes, full),
     result: result?.isError || !result
@@ -4354,6 +4373,7 @@ async function searchContext(args, observation = undefined) {
   if (observation) {
     observation.engineEventId = boundedEngineEventId(result?.retrieval_event_id);
     observation.stageTrace = result?.stage_trace;
+    observation.fileMap = result?.file_map;
   }
   const context = response.context ?? {};
   const hits = Array.isArray(result.retrieved_chunks) ? result.retrieved_chunks : [];
@@ -5177,6 +5197,7 @@ function formatSearchResult({ baseUrl, query, repoPath, workspaceId, identity, t
     `- scoreSemantics: ${result.score_semantics ?? "backend-specific rank score"}`,
     `- hits: ${hits.length}`,
     ...formatServerPackingLines(serverEvidence),
+    ...formatFileMapLines(result),
     ...(retrievalWarning ? [`- retrievalWarning: ${retrievalWarning}`] : []),
     ...formatWarnings(index.health_warnings),
     ...formatReadPreparation(readPreparation),
@@ -5382,6 +5403,37 @@ function formatServerPackingLines(serverEvidence) {
     `- evidenceBudget: used ${count(packing.used_chars)} of ${count(packing.budget_chars)} chars; ${
       count(packing.spans_dropped_budget)} span(s) dropped`,
   ];
+}
+
+// ARC-001: one line saying what the server's file map did for this request.
+// The server sends ``file_map`` only when RETRIEVAL_FILE_MAP is on.
+function retrievalJournalFileMap(value) {
+  const facts = asRecord(value);
+  const status = optionalString(facts.status);
+  if (!status || !/^[a-z_]{1,32}$/.test(status)) return null;
+  const record = { status };
+  const reason = optionalString(facts.reason);
+  if (reason && /^[a-z_]{1,64}$/.test(reason)) record.reason = reason;
+  for (const key of ["paths", "filesNamed", "units", "picked", "delivered", "filePickMs", "unitPickMs"]) {
+    if (Number.isSafeInteger(facts[key]) && facts[key] >= 0) record[key] = facts[key];
+  }
+  return record;
+}
+
+function formatFileMapLines(result) {
+  const facts = asRecord(result?.file_map);
+  const status = optionalString(facts.status);
+  if (!status) return [];
+  const count = (value) => (Number.isSafeInteger(value) ? value : null);
+  const details = [
+    optionalString(facts.reason),
+    count(facts.filesNamed) !== null ? `${facts.filesNamed} file(s) named` : null,
+    count(facts.picked) !== null ? `${facts.picked} of ${count(facts.units) ?? "?"} unit(s) picked` : null,
+    count(facts.filePickMs) !== null || count(facts.unitPickMs) !== null
+      ? `${(count(facts.filePickMs) ?? 0) + (count(facts.unitPickMs) ?? 0)} ms`
+      : null,
+  ].filter(Boolean);
+  return [`- fileMap: ${status}${details.length ? ` (${details.join("; ")})` : ""}`];
 }
 
 function formatServerPackedHit(hit, ordinal) {
@@ -5785,6 +5837,7 @@ async function enhancePrompt(args, observation = undefined) {
   if (observation) {
     observation.engineEventId = boundedEngineEventId(result?.retrieval_event_id);
     observation.stageTrace = result?.stage_trace;
+    observation.fileMap = result?.file_map;
     observation.enhancementLocalFallback = usedLocalFallback;
     observation.enhancementLocalOnlyUsed = usedLocalFallback || localOnly;
   }
@@ -5838,6 +5891,7 @@ async function enhancePrompt(args, observation = undefined) {
     `- retrievalNotFound: ${result.retrieval_not_found ?? false}`,
     `- scoreSemantics: ${result.score_semantics ?? "backend-specific rank score"}`,
     ...formatServerPackingLines(serverEvidence),
+    ...formatFileMapLines(result),
     ...(result.retrieval_warning ? [`- retrievalWarning: ${result.retrieval_warning}`] : []),
     `- enhancementBackend: ${result.enhancement_backend ?? "unknown"}`,
     ...(usedLocalFallback ? ["- localFallback: retried with localOnly=true after generation setup failed"] : []),
@@ -6857,7 +6911,8 @@ function classifySyncRelativePath(relativePath, context) {
   }
   const segments = normalized.split("/").filter(Boolean);
   if (
-    segments.some((segment) => EXCLUDED_PATH_SEGMENTS.has(segment) || segment.startsWith("."))
+    segments.some((segment) => EXCLUDED_PATH_SEGMENTS.has(segment)
+      || (segment.startsWith(".") && !(context?.pipelineFilesEnabled === true && isPipelineDotPath(normalized))))
     && !SAFE_INDEXABLE_PATHS.has(normalized)
   ) {
     return { accepted: false, reason: "excluded_segment" };
@@ -6930,6 +6985,23 @@ function isBuildTierName(name) {
     || BUILD_EXTENSIONS.has(path.posix.extname(name))
     || (name.startsWith("tsconfig") && name.endsWith(".json"))
     || /^(requirements|constraints)([-_].*)?\.txt$/.test(name);
+}
+
+function isPipelineDotPath(relativePath) {
+  return PIPELINE_DOT_PATH.test(relativePath)
+    && !relativePath.split("/").slice(1).some((segment) => segment.startsWith("."));
+}
+
+function isUnderPipelineDotRoot(relativePath) {
+  const root = relativePath.split("/")[0];
+  return root.startsWith(".") && [...PIPELINE_DOT_DIRECTORIES, ...PIPELINE_DOT_SUBTREES].some((entry) => entry.split("/")[0] === root);
+}
+
+function isPipelineDotPathAncestor(relativePath) {
+  const normalized = relativePath.replace(/\/+$/, "");
+  if (normalized.split("/").slice(1).some((segment) => segment.startsWith(".") || segment.length === 0)) return false;
+  return PIPELINE_DOT_DIRECTORIES.has(normalized)
+    || PIPELINE_DOT_SUBTREES.some((subtree) => normalized === subtree || normalized.startsWith(`${subtree}/`));
 }
 
 function isSafeIndexableDirectoryAncestor(relativePath) {
