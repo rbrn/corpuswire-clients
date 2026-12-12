@@ -2911,6 +2911,8 @@ async function writeRetrievalJournal(params, result, startedAt, elapsedMs, obser
       ? retrievalJournalErrorSummary(observation.error) ?? { category: "other", httpStatus: null, errorCode: null }
       : null,
     ...retrievalJournalStageTrace(observation.stageTrace, full),
+    // ARC-001: what the server's file map did; codes and counts only.
+    fileMap: retrievalJournalFileMap(observation.fileMap),
     workspaceGit: observation.workspaceGit ?? null,
     input: retrievalJournalCapture(input, limits.inputBytes, full),
     result: result?.isError || !result
@@ -4371,6 +4373,7 @@ async function searchContext(args, observation = undefined) {
   if (observation) {
     observation.engineEventId = boundedEngineEventId(result?.retrieval_event_id);
     observation.stageTrace = result?.stage_trace;
+    observation.fileMap = result?.file_map;
   }
   const context = response.context ?? {};
   const hits = Array.isArray(result.retrieved_chunks) ? result.retrieved_chunks : [];
@@ -5194,6 +5197,7 @@ function formatSearchResult({ baseUrl, query, repoPath, workspaceId, identity, t
     `- scoreSemantics: ${result.score_semantics ?? "backend-specific rank score"}`,
     `- hits: ${hits.length}`,
     ...formatServerPackingLines(serverEvidence),
+    ...formatFileMapLines(result),
     ...(retrievalWarning ? [`- retrievalWarning: ${retrievalWarning}`] : []),
     ...formatWarnings(index.health_warnings),
     ...formatReadPreparation(readPreparation),
@@ -5399,6 +5403,37 @@ function formatServerPackingLines(serverEvidence) {
     `- evidenceBudget: used ${count(packing.used_chars)} of ${count(packing.budget_chars)} chars; ${
       count(packing.spans_dropped_budget)} span(s) dropped`,
   ];
+}
+
+// ARC-001: one line saying what the server's file map did for this request.
+// The server sends ``file_map`` only when RETRIEVAL_FILE_MAP is on.
+function retrievalJournalFileMap(value) {
+  const facts = asRecord(value);
+  const status = optionalString(facts.status);
+  if (!status || !/^[a-z_]{1,32}$/.test(status)) return null;
+  const record = { status };
+  const reason = optionalString(facts.reason);
+  if (reason && /^[a-z_]{1,64}$/.test(reason)) record.reason = reason;
+  for (const key of ["paths", "filesNamed", "units", "picked", "delivered", "filePickMs", "unitPickMs"]) {
+    if (Number.isSafeInteger(facts[key]) && facts[key] >= 0) record[key] = facts[key];
+  }
+  return record;
+}
+
+function formatFileMapLines(result) {
+  const facts = asRecord(result?.file_map);
+  const status = optionalString(facts.status);
+  if (!status) return [];
+  const count = (value) => (Number.isSafeInteger(value) ? value : null);
+  const details = [
+    optionalString(facts.reason),
+    count(facts.filesNamed) !== null ? `${facts.filesNamed} file(s) named` : null,
+    count(facts.picked) !== null ? `${facts.picked} of ${count(facts.units) ?? "?"} unit(s) picked` : null,
+    count(facts.filePickMs) !== null || count(facts.unitPickMs) !== null
+      ? `${(count(facts.filePickMs) ?? 0) + (count(facts.unitPickMs) ?? 0)} ms`
+      : null,
+  ].filter(Boolean);
+  return [`- fileMap: ${status}${details.length ? ` (${details.join("; ")})` : ""}`];
 }
 
 function formatServerPackedHit(hit, ordinal) {
@@ -5802,6 +5837,7 @@ async function enhancePrompt(args, observation = undefined) {
   if (observation) {
     observation.engineEventId = boundedEngineEventId(result?.retrieval_event_id);
     observation.stageTrace = result?.stage_trace;
+    observation.fileMap = result?.file_map;
     observation.enhancementLocalFallback = usedLocalFallback;
     observation.enhancementLocalOnlyUsed = usedLocalFallback || localOnly;
   }
@@ -5855,6 +5891,7 @@ async function enhancePrompt(args, observation = undefined) {
     `- retrievalNotFound: ${result.retrieval_not_found ?? false}`,
     `- scoreSemantics: ${result.score_semantics ?? "backend-specific rank score"}`,
     ...formatServerPackingLines(serverEvidence),
+    ...formatFileMapLines(result),
     ...(result.retrieval_warning ? [`- retrievalWarning: ${result.retrieval_warning}`] : []),
     `- enhancementBackend: ${result.enhancement_backend ?? "unknown"}`,
     ...(usedLocalFallback ? ["- localFallback: retried with localOnly=true after generation setup failed"] : []),

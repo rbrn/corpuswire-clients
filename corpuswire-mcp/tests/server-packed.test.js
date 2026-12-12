@@ -272,6 +272,13 @@ test("MCP search and enhance render complete server spans and fall back byte-for
         assert.doesNotMatch(rendered, / {3}text:/);
         assert.match(rendered, /Citations:\n- docs\/guide\.md:3-5\n- docs\/guide\.md:20-21\n- src\/app\.js:10-12$/);
       }
+      assert.doesNotMatch(rendered, /- fileMap:/);
+      const mapped = await auto.call(tool, args, { ...packedResult, file_map: {
+        status: "applied", paths: 40, filesNamed: 12, units: 30, picked: 9, filePickMs: 2100, unitPickMs: 1300 } });
+      assert.match(mapped, /- fileMap: applied \(12 file\(s\) named; 9 of 30 unit\(s\) picked; 3400 ms\)/);
+      const skipped = await auto.call(tool, args, { ...packedResult, file_map: {
+        status: "skipped", reason: "not_structure_question" } });
+      assert.match(skipped, /- fileMap: skipped \(not_structure_question\)/);
       // Incomplete packing, a fallback reason, malformed spans and env off: unchanged output.
       for (const fallback of [
         { ...BASE_RESULT, ...packed({ complete: false }) },
